@@ -1,0 +1,8 @@
+langgraph
+langchain
+langchain-community
+gradio
+llama-index
+llama-index-llms-ollama
+llama-index-embeddings-ollama
+python-dotenv

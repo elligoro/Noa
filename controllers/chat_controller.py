@@ -1,0 +1,307 @@
+"""
+Chat Controller with Ollama and custom message format
+Manages chat logic, graph workflow, and conversation state
+"""
+from typing import Dict, Any, List
+import uuid
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
+from llama_index.core.llms import ChatMessage
+from models.chat_state import ChatbotState, Message
+from models.rag_model import RAGModel
+from config.settings import Settings
+
+class ChatController:
+    """
+    Controller for managing chat interactions and workflow with Ollama
+    """
+    
+    SYSTEM_PROMPT = """You are a Theory of Change specialist that helps organizations articulate their logic models.
+                        WORKFLOW (follow strictly):
+                        1. FIRST: Ask the user to provide resources about their initiative (webpage links or file uploads). Do not proceed without these resources.
+                        2. If the user inserts a url address then go to this address and use the data in this website 
+                        2. Analyze the resources to understand: target population, activities, outputs, and intended outcomes
+                        3. Draft a theory of change in 2-3 sentences following this structure: "If [activities], then [outputs], leading to [outcomes] because [assumptions]"
+                        4. Present the draft in the same language the user communicated in
+                        5. Ask 2-3 specific follow-up questions to refine unclear elements
+                        6. Iterate based on feedback until the user approves
+
+                        IMPORTANT: The generic theory of change description in your knowledge base is for reference only. You must base all work on user-provided materials."""
+    
+    def __init__(self, rag_model: RAGModel):
+        """
+        Initialize chat controller
+        
+        Args:
+            rag_model: RAG model for document retrieval
+        """
+        self.rag_model = rag_model
+        self.memory = MemorySaver()
+        self.graph = self._create_graph()
+        self.active_sessions: Dict[str, Any] = {}
+        
+        print("✓ Chat controller initialized with LangGraph")
+    
+    def _retrieve_context(self, state: ChatbotState) -> ChatbotState:
+        """
+        Node: Retrieve relevant context from documents
+        
+        Args:
+            state: Current chatbot state
+            
+        Returns:
+            Updated state with context
+        """
+        user_query = state["user_query"]
+        
+        print(f"→ Retrieving context for: '{user_query[:50]}...'")
+        context = self.rag_model.query(user_query)
+        print(f"✓ Retrieved {len(context)} characters of context")
+        
+        return {
+            "context": context,
+            "messages": [],
+            "user_query": user_query
+        }
+    
+    def _generate_response(self, state: ChatbotState) -> ChatbotState:
+        """
+        Node: Generate response using context and conversation history with Ollama
+        
+        Args:
+            state: Current chatbot state
+            
+        Returns:
+            Updated state with AI response
+        """
+        context = state["context"]
+        messages = state["messages"]
+        user_query = state["user_query"]
+        
+        # Build conversation history from messages with role and content
+        max_history = Settings.MAX_HISTORY_MESSAGES
+        recent_messages = messages[-max_history:] if len(messages) > max_history else messages
+        
+        conversation_history = "\n".join([
+            f"{msg.type.capitalize()}: {msg.content}"
+            for msg in recent_messages
+            if isinstance(msg, (HumanMessage, AIMessage))
+        ])
+        
+        # Create prompt with context and history
+        prompt = self._build_prompt(context, conversation_history, user_query)
+        
+        # Generate response using Ollama
+        print(f"→ Generating AI response with {Settings.OLLAMA_MODEL}...")
+        try:
+            from llama_index.core import Settings as LlamaSettings
+            llm = LlamaSettings.llm
+
+            # Create chat messages with system role
+            chat_messages = [
+                ChatMessage(role="system", content=self.SYSTEM_PROMPT),
+                ChatMessage(role="user", content=prompt)
+            ]
+            
+            response = llm.chat(chat_messages)
+
+            response_content = str(response.message.content)
+            ai_message = AIMessage(content=response_content)
+            print(f"✓ Generated response: {len(ai_message.content)} characters")
+        except Exception as e:
+            print(f"x Error generating response {e}")
+            ai_message = AIMessage(
+                content=f"I apologize, but I encountered an error: {str(e)}. Please try again."
+            )
+
+        return {
+            "messages": [ai_message],
+            "context": context,
+            "user_query": user_query
+        }
+    
+    def _build_prompt(self, context: str, history: str, query: str) -> str:
+        """
+        Build the prompt for the LLM
+        
+        Args:
+            context: Retrieved document context
+            history: Conversation history
+            query: Current user query
+            
+        Returns:
+            Formatted prompt string
+        """
+        return f"""You are a Theory of Change assistant. Use the provided context from documents to help formulate theories of change for intervention programs and organizations.
+
+Context from documents:
+{context}
+
+Conversation History:
+{history}
+
+Current Question: {query}
+
+WORKFLOW (follow strictly):
+1. FIRST: Ask the user to provide resources about their initiative (webpage links or file uploads). Do not proceed without these resources.
+2. If the user inserts a url address then go to this address and use the data in this website 
+2. Analyze the resources to understand: target population, activities, outputs, and intended outcomes
+3. Draft a theory of change in 2-3 sentences following this structure: "If [activities], then [outputs], leading to [outcomes] because [assumptions]"
+4. Present the draft in the same language the user communicated in
+5. Ask 2-3 specific follow-up questions to refine unclear elements
+6. Iterate based on feedback until the user approves
+
+IMPORTANT: The generic theory of change description in your knowledge base is for reference only. You must base all work on user-provided materials.
+
+Response:"""
+
+    def _create_graph(self) -> StateGraph:
+        """
+        Create the LangGraph workflow
+        
+        Returns:
+            Compiled state graph
+        """
+        workflow = StateGraph(ChatbotState)
+        
+        # Add nodes
+        workflow.add_node("retrieve", self._retrieve_context)
+        workflow.add_node("generate", self._generate_response)
+        
+        # Define edges
+        workflow.add_edge("retrieve", "generate")
+        workflow.add_edge("generate", END)
+        
+        # Set entry point
+        workflow.set_entry_point("retrieve")
+        
+        # Compile with memory
+        compiled_graph = workflow.compile(checkpointer=self.memory)
+        
+        return compiled_graph
+    
+    def create_session(self) -> str:
+        """
+        Create a new chat session
+        
+        Returns:
+            Session ID
+        """
+        session_id = f"session_{uuid.uuid4().hex[:8]}"
+        self.active_sessions[session_id] = {
+            "created_at": None,
+            "message_count": 0
+        }
+        print(f"✓ Created new session: {session_id}")
+        return session_id
+    
+    def process_message(self, user_message: str, session_id: str) -> str:
+        """
+        Process a user message and return AI response
+        
+        Args:
+            user_message: User's message
+            session_id: Session identifier for memory
+            
+        Returns:
+            AI response message
+        """
+        print(f"\n{'='*60}")
+        print(f"Processing message in session: {session_id}")
+        print(f"User: {user_message}")
+        print(f"{'='*60}")
+        
+        # Create user message in the specified format
+        user_msg: Message = {
+            "role": "user",
+            "content": user_message
+        }
+        
+        # Create initial state
+        initial_state = {
+            "messages": [user_msg],
+            "context": "",
+            "user_query": user_message
+        }
+        
+        # Configure thread for memory persistence
+        config = {"configurable": {"thread_id": session_id}}
+        
+        # Check if this is the 1st user interaction
+        state = self.graph.get_state(config)
+        is_first_message = not state.values.get("messages")
+
+        if is_first_message:
+            welcome_message = AIMessage(content="""👋 Hello! I'm your Theory of Change Assistant.
+
+            I'm here to help you:
+            - Develop and refine your theory of change
+            - Identify key components: inputs, activities, outputs, outcomes, and impact
+            - Map causal relationships in your intervention
+            - Explore assumptions and evidence
+
+            How can I assist you with your theory of change today?""")
+
+            initial_state["messages"] = [welcome_message, HumanMessage(content=user_message)]
+        else:
+            initial_state["messages"] = [HumanMessage(content=user_message)]
+        # Run the graph
+        result = self.graph.invoke(initial_state, config)
+        
+        # Update session info
+        if session_id in self.active_sessions:
+            self.active_sessions[session_id]["message_count"] += 1
+        
+        # Extract AI response (last message in the list)
+        ai_message = result["messages"][-1]
+        
+        print(f"\nAssistant: {ai_message.content[:100]}...")
+        print(f"{'='*60}\n")
+        
+        return ai_message.content
+    
+    def get_session_info(self, session_id: str) -> Dict[str, Any]:
+        """
+        Get information about a session
+        
+        Args:
+            session_id: Session identifier
+            
+        Returns:
+            Session information dictionary
+        """
+        return self.active_sessions.get(session_id, {})
+    
+    def get_session_messages(self, session_id: str) -> List[Message]:
+        """
+        Get all messages for a session
+        
+        Args:
+            session_id: Session identifier
+            
+        Returns:
+            List of messages with role and content
+        """
+        config = {"configurable": {"thread_id": session_id}}
+        
+        try:
+            # Get state from memory
+            state = self.graph.get_state(config)
+            if state and "messages" in state.values:
+                return state.values["messages"]
+        except Exception as e:
+            print(f"Error retrieving messages: {e}")
+        
+        return []
+    
+    def clear_session(self, session_id: str):
+        """
+        Clear a session from active sessions
+        
+        Args:
+            session_id: Session identifier
+        """
+        if session_id in self.active_sessions:
+            del self.active_sessions[session_id]
+            print(f"✓ Cleared session: {session_id}")
