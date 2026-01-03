@@ -26,9 +26,22 @@ class Settings:
     TEMPERATURE = float(os.getenv("TEMPERATURE", "0.7"))
     SIMILARITY_TOP_K = int(os.getenv("SIMILARITY_TOP_K", "3"))
     REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "120.0"))
+    CONTEXT_WINDOW = int(os.getenv("CONTEXT_WINDOW", "4096"))
 
     # Chat configuration
-    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES","6"))
+    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES","4"))
+
+    # Theory of Change specific settings
+    MAX_THEORY_SENTENCES = int(os.getenv("MAX_THEORY_SENTENCES", "3"))
+    REQUIRE_RESOURCES_FIRST = os.getenv("REQUIRE_RESOURCES_FIRST", "True").lower() == "true"
+
+    # Web scraper configuration
+    WEB_SCRAPER_TIMEOUT = int(os.getenv("WEB_SCRAPER_TIMEOUT", "30"))
+    MAX_URL_CONTENT_LENGTH = int(os.getenv("MAX_URL_CONTENT_LENGTH", "8000"))
+    MAX_TOTAL_URL_CONTENT = int(os.getenv("MAX_TOTAL_URL_CONTENT", "12000"))
+
+    # Context Management
+    MAX_CONTEXT_LENGTH = int(os.getenv("MAX_CONTEXT_LENGTH", "2000"))
 
     @classmethod
     def validate(cls):

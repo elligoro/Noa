@@ -8,8 +8,10 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from llama_index.core.llms import ChatMessage
+
 from models.chat_state import ChatbotState, Message
 from models.rag_model import RAGModel
+from utils.web_scraper import WebScraper
 from config.settings import Settings
 
 class ChatController:
@@ -37,12 +39,38 @@ class ChatController:
             rag_model: RAG model for document retrieval
         """
         self.rag_model = rag_model
+        self.web_scraper = WebScraper(timeout=Settings.WEB_SCRAPER_TIMEOUT)
         self.memory = MemorySaver()
         self.graph = self._create_graph()
         self.active_sessions: Dict[str, Any] = {}
         
         print("✓ Chat controller initialized with LangGraph")
+        print("✓ Web scraper initialized for URL processing")
+        print("✓ System prompt loaded for Theory of Change assistant")
     
+    def _detect_and_fetch_urls(self, message: str) -> tuple[str, str]:
+        """
+        Detect URLs in message and fetch their content
+
+        Args:
+            message: User message that contain URLs
+        
+        Returns:
+            Tuple of (original_message, fetched_content)
+        """
+        # Extrect URLs from message
+        urls = self.web_scraper.extract_urls(message)
+
+        if not urls:
+            return message, ""
+        
+        print(f"→ Detected {len(urls)} URL(s) in message")
+
+        # Fetch content from all URLs with total length limit
+        fetched_content = self.web_scraper.get_summary_content(urls, total_max_length=Settings.MAX_TOTAL_URL_CONTENT)
+
+        return message, fetched_content
+
     def _retrieve_context(self, state: ChatbotState) -> ChatbotState:
         """
         Node: Retrieve relevant context from documents
@@ -145,12 +173,12 @@ Current Question: {query}
 
 WORKFLOW (follow strictly):
 1. FIRST: Ask the user to provide resources about their initiative (webpage links or file uploads). Do not proceed without these resources.
-2. If the user inserts a url address then go to this address and use the data in this website 
-2. Analyze the resources to understand: target population, activities, outputs, and intended outcomes
-3. Draft a theory of change in 2-3 sentences following this structure: "If [activities], then [outputs], leading to [outcomes] because [assumptions]"
-4. Present the draft in the same language the user communicated in
-5. Ask 2-3 specific follow-up questions to refine unclear elements
-6. Iterate based on feedback until the user approves
+2. If the user inserts url addresses as part of the conversation then go to those URL addresses and use the data from the web sites as a context for the answers. 
+2. Analyze the resources to understand: target population, activities, outputs, and intended outcomes.
+3. Draft a theory of change in 2-3 sentences following this structure: "If [activities], then [outputs], leading to [outcomes] because [assumptions]".
+4. Present the draft in the same language the user communicated in.
+5. Ask 2-3 specific follow-up questions to refine unclear elements.
+6. Iterate based on feedback until the user approves.
 
 IMPORTANT: The generic theory of change description in your knowledge base is for reference only. You must base all work on user-provided materials.
 
@@ -191,7 +219,9 @@ Response:"""
         session_id = f"session_{uuid.uuid4().hex[:8]}"
         self.active_sessions[session_id] = {
             "created_at": None,
-            "message_count": 0
+            "message_count": 0,
+            "has_resources": False,
+            "fetched_urls": []
         }
         print(f"✓ Created new session: {session_id}")
         return session_id
@@ -212,26 +242,38 @@ Response:"""
         print(f"User: {user_message}")
         print(f"{'='*60}")
         
+        # Detect and fetch URLs if present
+        original_message, url_content = self._detect_and_fetch_urls(user_message)
+
+        # If URLs were found and content fetched, append to message
+        enhanced_message = user_message
+        if url_content: 
+            enhanced_message = f"""{user_message}
+            [Note: The following content was automaticaly fetched from the URL(s) you provided]
+
+            {url_content}"""
+
         # Create user message in the specified format
         user_msg: Message = {
             "role": "user",
-            "content": user_message
+            "content": enhanced_message
         }
         
         # Create initial state
         initial_state = {
             "messages": [user_msg],
             "context": "",
-            "user_query": user_message
+            "user_query": enhanced_message
         }
         
         # Configure thread for memory persistence
         config = {"configurable": {"thread_id": session_id}}
         
-        # Check if this is the 1st user interaction
-        state = self.graph.get_state(config)
-        is_first_message = not state.values.get("messages")
+        # Check if this is the first message
+        session_info = self.active_sessions.get(session_id, {})
+        is_first_message = session_info.get("message_count", 0) == 0
 
+        # Create initial state with system message for first interaction
         if is_first_message:
             welcome_message = AIMessage(content="""👋 Hello! I'm your Theory of Change Assistant.
 
@@ -243,23 +285,39 @@ Response:"""
 
             How can I assist you with your theory of change today?""")
 
-            initial_state["messages"] = [welcome_message, HumanMessage(content=user_message)]
+            initial_state["messages"] = [welcome_message, HumanMessage(content=enhanced_message)]
         else:
-            initial_state["messages"] = [HumanMessage(content=user_message)]
-        # Run the graph
-        result = self.graph.invoke(initial_state, config)
+            initial_state["messages"] = [HumanMessage(content=enhanced_message)]
+
+        try:
+            # Run the graph
+            result = self.graph.invoke(initial_state, config)
+            
+            # Update session info
+            if session_id in self.active_sessions:
+                self.active_sessions[session_id]["message_count"] += 1
+
+                if any(keyword in user_message.lower() for keyword in 
+                       ["document", "file", "upload", "resource", "information", "about", "http"]):
+                    self.active_sessions[session_id]["has_resources"] = True
+
+            # Extract AI response (last message in the list)
+            ai_message = result["messages"][-1]
+
+            # If URLs were fetched, add a note to the response
+            response_content = ai_message.content
+            if url_content:
+                urls = self.web_scraper.extract_urls(user_message)
+                response_content = f"✓ I've successfully fetched and analyzed the content from {len(urls)} URL(s) you provided.\n\n{response_content}"
+
+            print(f"\nAssistant: {ai_message.content[:100]}...")
+            print(f"{'='*60}\n")
         
-        # Update session info
-        if session_id in self.active_sessions:
-            self.active_sessions[session_id]["message_count"] += 1
-        
-        # Extract AI response (last message in the list)
-        ai_message = result["messages"][-1]
-        
-        print(f"\nAssistant: {ai_message.content[:100]}...")
-        print(f"{'='*60}\n")
-        
-        return ai_message.content
+            return response_content
+        except Exception as e:
+            error_msg = f"I apologize, but I encountered an error producing your message: {str(e)}"
+            print(f"x Error: {e}")
+            return error_msg
     
     def get_session_info(self, session_id: str) -> Dict[str, Any]:
         """
